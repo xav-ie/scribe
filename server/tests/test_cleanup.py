@@ -72,7 +72,13 @@ def model(server, monkeypatch):
     monkeypatch.setattr(server, "CLEANUP_AUTO", True)
     monkeypatch.setattr(server, "_JOBS", {})
     yield fake
+    # A run left going would hold the model lock into the next test.
+    for thread in threading.enumerate():
+        if thread.name.endswith("(_cleanup_worker)"):
+            thread.join(timeout=10)
+            assert not thread.is_alive(), "a cleanup run outlived its test"
     fake.http.shutdown()
+    fake.http.server_close()
 
 
 def meeting(**extra):
