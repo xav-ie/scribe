@@ -97,6 +97,13 @@ in
           ];
           description = "More llama-server flags.";
         };
+
+        idleStop = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "15min";
+          description = "Start the cleanup server on its first request and stop it after this long without one, so it holds no memory between meetings. Each start loads the model again, about 6 seconds on an RTX 3060 Ti. Null keeps it running.";
+        };
       };
 
       url = lib.mkOption {
@@ -206,51 +213,97 @@ in
         };
       }
 
-      (lib.mkIf cfg.cleanup.server.enable {
-        services.scribe.cleanup.url = lib.mkDefault "http://host.containers.internal:${toString cfg.cleanup.server.port}/v1";
-        # The container comes in over podman's bridge; open the port there only.
-        networking.firewall.interfaces.podman0.allowedTCPPorts = [ cfg.cleanup.server.port ];
+      (lib.mkIf cfg.cleanup.server.enable (
+        let
+          onDemand = cfg.cleanup.server.idleStop != null;
+          # On demand, systemd holds the port and llama-server listens here behind a proxy.
+          socket = "/run/scribe-cleanup/server.sock";
+        in
+        {
+          services.scribe.cleanup.url = lib.mkDefault "http://host.containers.internal:${toString cfg.cleanup.server.port}/v1";
+          # The container comes in over podman's bridge; open the port there only.
+          networking.firewall.interfaces.podman0.allowedTCPPorts = [ cfg.cleanup.server.port ];
 
-        systemd.services.scribe-cleanup = {
-          description = "scribe cleanup model (llama.cpp)";
-          wantedBy = [ "multi-user.target" ];
-          after = [ "network-online.target" ];
-          wants = [ "network-online.target" ];
-          # Downloads land in the state directory, so the first start needs the network once.
-          environment.LLAMA_CACHE = "/var/lib/scribe-cleanup";
-          serviceConfig = {
-            ExecStart = lib.escapeShellArgs (
-              [
-                (lib.getExe' cfg.cleanup.server.package "llama-server")
-                (if lib.hasPrefix "/" cfg.cleanup.server.model then "--model" else "--hf-repo")
-                cfg.cleanup.server.model
-                "--host"
-                cfg.cleanup.server.address
-                "--port"
-                (toString cfg.cleanup.server.port)
-                "--ctx-size"
-                "8192"
-                "--n-gpu-layers"
-                (toString cfg.cleanup.server.gpuLayers)
-                # Prompt lookup: the cleaned text mostly repeats the transcript, so drafts come from the prompt.
-                "--spec-type"
-                "ngram-simple"
-                "--spec-ngram-simple-size-n"
-                "3"
-                "--spec-ngram-simple-size-m"
-                "16"
-              ]
-              ++ cfg.cleanup.server.extraFlags
-            );
-            DynamicUser = true;
-            StateDirectory = "scribe-cleanup";
-            Restart = "on-failure";
-            RestartSec = 10;
-            # First start downloads the 3.3 GB model.
-            TimeoutStartSec = "30min";
+          systemd.sockets.scribe-cleanup-proxy = lib.mkIf onDemand {
+            description = "scribe cleanup model, started on demand";
+            wantedBy = [ "sockets.target" ];
+            listenStreams = [ "${cfg.cleanup.server.address}:${toString cfg.cleanup.server.port}" ];
           };
-        };
-      })
+
+          systemd.services.scribe-cleanup-proxy = lib.mkIf onDemand {
+            description = "scribe cleanup model proxy";
+            requires = [ "scribe-cleanup.service" ];
+            after = [ "scribe-cleanup.service" ];
+            serviceConfig = {
+              ExecStart = "${config.systemd.package}/lib/systemd/systemd-socket-proxyd --exit-idle-time=${cfg.cleanup.server.idleStop} ${socket}";
+              PrivateNetwork = true;
+            };
+          };
+
+          systemd.services.scribe-cleanup = {
+            description = "scribe cleanup model (llama.cpp)";
+            wantedBy = lib.mkIf (!onDemand) [ "multi-user.target" ];
+            after = [ "network-online.target" ];
+            wants = [ "network-online.target" ];
+            # Stops once the proxy exits idle.
+            unitConfig.StopWhenUnneeded = onDemand;
+            # Downloads land in the state directory, so the first start needs the network once.
+            environment.LLAMA_CACHE = "/var/lib/scribe-cleanup";
+            serviceConfig = {
+              ExecStart = lib.escapeShellArgs (
+                [
+                  (lib.getExe' cfg.cleanup.server.package "llama-server")
+                  (if lib.hasPrefix "/" cfg.cleanup.server.model then "--model" else "--hf-repo")
+                  cfg.cleanup.server.model
+                ]
+                ++ (
+                  if onDemand then
+                    [
+                      "--host"
+                      socket
+                    ]
+                  else
+                    [
+                      "--host"
+                      cfg.cleanup.server.address
+                      "--port"
+                      (toString cfg.cleanup.server.port)
+                    ]
+                )
+                ++ [
+                  "--ctx-size"
+                  "8192"
+                  "--n-gpu-layers"
+                  (toString cfg.cleanup.server.gpuLayers)
+                  # Prompt lookup: the cleaned text mostly repeats the transcript, so drafts come from the prompt.
+                  "--spec-type"
+                  "ngram-simple"
+                  "--spec-ngram-simple-size-n"
+                  "3"
+                  "--spec-ngram-simple-size-m"
+                  "16"
+                ]
+                ++ cfg.cleanup.server.extraFlags
+              );
+              # The proxy starts after this, so hold the start until the model answers.
+              ExecStartPost = lib.mkIf onDemand (
+                pkgs.writeShellScript "scribe-cleanup-ready" ''
+                  until ${lib.getExe pkgs.curl} -sf -o /dev/null --unix-socket ${socket} http://localhost/health; do
+                    sleep 0.5
+                  done
+                ''
+              );
+              RuntimeDirectory = lib.mkIf onDemand "scribe-cleanup";
+              DynamicUser = true;
+              StateDirectory = "scribe-cleanup";
+              Restart = "on-failure";
+              RestartSec = 10;
+              # First start downloads the 3.3 GB model.
+              TimeoutStartSec = "30min";
+            };
+          };
+        }
+      ))
     ]
   );
 }
