@@ -1,3 +1,11 @@
+## 0.1.10 (2026-12-07)
+
+### Features
+
+#### Start the cleanup model on demand
+
+`services.scribe.cleanup.server.idleStop` (for example `"15min"`) has systemd hold the cleanup port, start llama-server on the first request and stop it after that long without one, so the model holds no RAM or GPU memory between meetings. A cold start adds a few seconds to the first cleanup.
+
 ## 0.1.9 (2026-11-23)
 
 ### Features
