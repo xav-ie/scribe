@@ -134,3 +134,38 @@ def test_vocab_tools(mcp, server):
     assert mcp["add_vocab"](["Ada", " Ada ", "NeMo"]) == ["Ada", "NeMo"]
     assert mcp["remove_vocab"](["Ada", "absent"]) == ["NeMo"]
     assert json.loads(server.VOCAB.read_text()) == ["NeMo"]
+
+
+def test_live_meeting_reads_its_transcript_so_far(mcp, server):
+    def stream(channel, words, speakers=()):
+        state = server.StreamState.__new__(server.StreamState)
+        state.words = [{"word": w, "start": s, "end": s + 0.4} for w, s in words]
+        return server.LiveStream(channel, state, JAN, list(speakers))
+
+    server.LIVE[SID] = {
+        "t": stream(
+            "tab",
+            [("hello", 0.0), ("all", 0.5), ("thanks", 3.0)],
+            [
+                {"name": "Ada", "from": JAN - 1000},
+                {"name": "Grace", "from": JAN + 2000},
+            ],
+        ),
+        "m": stream("mic", [("hi", 1.5)]),
+    }
+    try:
+        text = mcp["get_transcript"](SID)
+        assert text.splitlines()[0].startswith(f"Meeting {SID}, live")
+        assert text.splitlines()[3:] == [
+            "[0:00] Ada: hello all",
+            "[0:01] Me: hi",
+            "[0:03] Grace: thanks",
+        ]
+        [listed] = mcp["list_meetings"]()
+        assert listed["live"] and listed["startedAt"]
+        assert listed["speakers"] == ["Ada", "Grace", "Me"]
+        assert mcp["search_transcripts"]("thanks")[0]["speaker"] == "Grace"
+        with pytest.raises(ToolError):
+            mcp["get_transcript"](SID, cleaned=True)
+    finally:
+        server.LIVE.pop(SID, None)

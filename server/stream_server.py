@@ -983,6 +983,9 @@ def list_sessions():
                 "live": True,
             }
         )
+    for s in out:
+        if s["live"] and not s["words"]:
+            s.update(_live_brief(s["sessionId"]))
     return sorted(
         out, key=lambda s: s["startedAt"] or s["modified"] * 1000, reverse=True
     )
@@ -1748,6 +1751,32 @@ def _merge_words(tab_words, mic):
     return segments
 
 
+def _live_segments(session_id):
+    """A running meeting's segments so far, from its live streams."""
+    tab, mic = [], []
+    for stream in list(LIVE.get(session_id, {}).values()):
+        if stream.epoch is None:
+            continue
+        words = _words(list(stream.state.words))
+        if stream.channel == "mic":
+            mic.append({"epoch": stream.epoch, "words": words})
+            continue
+        timeline = sorted(stream.speakers, key=lambda s: s["from"])
+        for w in words:
+            at = stream.epoch + (w["start"] + w["end"]) / 2 * 1000
+            tab.append((at, _speaker_at(timeline, at + LEAD_MS), w["word"]))
+    return _merge_words(tab, mic)
+
+
+def _live_brief(session_id):
+    segments = _live_segments(session_id)
+    return {
+        "startedAt": segments[0]["at"] if segments else None,
+        "speakers": sorted({s["speaker"] for s in segments}),
+        "words": sum(len(s["text"].split()) for s in segments),
+    }
+
+
 def _speech_runs(words, epoch, timeline):
     """Runs of words split at pauses and at VOICE_RUN_S, as (first, last,
     inside): inside when no speaker change falls within VOICE_MARGIN_MS."""
@@ -2182,6 +2211,7 @@ def list_meetings(
                 "words": s["words"],
                 "cleanup": cleanups[-1]["status"] if cleanups else None,
                 "cleaned": _cleaned_brief(s["sessionId"]),
+                "live": s["live"],
             }
         )
     return out
@@ -2193,8 +2223,15 @@ def get_transcript(session_id: str, cleaned: bool = False) -> str:
     start of the recording. cleaned=true returns the cleanup model's copy
     instead (fillers, stutters and false starts removed, punctuation fixed;
     lines its safety check kept as spoken end in "(as spoken)"), when the
-    meeting has one (list_meetings says); the original stays the record."""
+    meeting has one (list_meetings says); the original stays the record.
+    A meeting still recording returns its transcript so far, marked live."""
     session = _read_session(_meeting_dir(session_id))
+    if not session and not cleaned and (segments := _live_segments(session_id)):
+        head = f"Meeting {session_id}, live: still recording, transcript so far, started {_iso(segments[0]['at'])}\nSpeakers: {', '.join(sorted({s['speaker'] for s in segments}))}"
+        lines = [
+            f"[{_clock(s['start'])}] {s['speaker']}: {s['text']}" for s in segments
+        ]
+        return "\n".join([head, "", *lines])
     if not session:
         raise ToolError(f"no transcript for session {session_id}")
     name = f' "{session["title"]}"' if session.get("title") else ""
@@ -2272,7 +2309,10 @@ def search_transcripts(
     hits = []
     for s in _sessions_between(since, until):
         session = _read_session(RECORDINGS / s["sessionId"]) or {}
-        for seg in session.get("segments") or []:
+        segments = session.get("segments") or (
+            _live_segments(s["sessionId"]) if s["live"] else []
+        )
+        for seg in segments:
             text = seg["text"]
             at = text.lower().find(needle)
             if at < 0:
