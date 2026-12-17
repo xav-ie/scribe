@@ -4,7 +4,7 @@
 # of the system closure.
 # Fully qualified, so it builds without unqualified-search-registries set in
 # registries.conf, and pinned by digest (Dependabot proposes updates).
-FROM docker.io/library/python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1
+FROM docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 # soundfile dlopens libsndfile; ca-certificates for the HF model download.
 # The CUDA stack ships inside the torch/nvidia-* wheels themselves, so a slim
